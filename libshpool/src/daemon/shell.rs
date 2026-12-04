@@ -126,17 +126,24 @@ impl Session {
     /// SIGKILL if that doesn't work (SIGTERM doesn't really work on shells).
     #[instrument(skip_all)]
     pub fn kill(&self) -> anyhow::Result<()> {
-        // SIGHUP is a signal to indicate that the terminal has disconnected
-        // from a process. We can't use the normal SIGTERM graceful-shutdown
-        // signal since shells just forward those to their child process,
-        // but for shells SIGHUP serves as the graceful shutdown signal.
-        signal::kill(Pid::from_raw(self.child_pid), Some(signal::Signal::SIGHUP))
-            .context("sending SIGHUP to child proc")?;
+        if self.child_exit_notifier.wait(Some(Duration::ZERO)).is_some() {
+            return Ok(());
+        }
+
+        // SIGHUP tells the shell that its terminal disconnected.
+        let pid = Pid::from_raw(self.child_pid);
+        match signal::kill(pid, Some(signal::Signal::SIGHUP)) {
+            Ok(()) => {}
+            Err(nix::errno::Errno::ESRCH) => return Ok(()),
+            Err(err) => return Err(err).context("sending SIGHUP to child proc"),
+        }
 
         if self.child_exit_notifier.wait(Some(SHELL_KILL_TIMEOUT)).is_none() {
             info!("child failed to exit within kill timeout, no longer being polite");
-            signal::kill(Pid::from_raw(self.child_pid), Some(signal::Signal::SIGKILL))
-                .context("sending SIGKILL to child proc")?;
+            match signal::kill(pid, Some(signal::Signal::SIGKILL)) {
+                Ok(()) | Err(nix::errno::Errno::ESRCH) => {}
+                Err(err) => return Err(err).context("sending SIGKILL to child proc"),
+            }
         }
 
         Ok(())

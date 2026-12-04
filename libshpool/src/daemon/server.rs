@@ -26,7 +26,7 @@ use std::{
     },
     path::{Path, PathBuf},
     process,
-    sync::Arc,
+    sync::{Arc, Weak},
     thread, time,
     time::{Duration, Instant},
 };
@@ -64,6 +64,8 @@ const DEFAULT_PROMPT_PREFIX: &str = "shpool:$SHPOOL_SESSION_NAME ";
 // global session table lock held.
 const SESSION_MSG_TIMEOUT: time::Duration = time::Duration::from_millis(500);
 
+type ChildWatcherRegistration = crossbeam_channel::Sender<Weak<Mutex<shell::SessionInner>>>;
+
 pub struct Server {
     config: config::Manager,
     /// A map from shell session names to session descriptors.
@@ -74,7 +76,7 @@ pub struct Server {
     /// the main thread to become available to accept new connections.
     shells: Arc<Mutex<HashMap<String, Box<shell::Session>>>>,
     runtime_dir: PathBuf,
-    register_new_reapable_session: crossbeam_channel::Sender<(String, Instant)>,
+    register_new_reapable_session: crossbeam_channel::Sender<(String, Instant, Weak<ExitNotifier>)>,
     hooks: Box<dyn hooks::Hooks + Send + Sync>,
     events_bus: Arc<events::EventBus>,
     daily_messenger: Arc<show_motd::DailyMessenger>,
@@ -336,7 +338,7 @@ impl Server {
             };
 
             info!("starting bidi stream loop");
-            match inner.bidi_stream(conn_id, init_tty_size, child_exit_notifier) {
+            match inner.bidi_stream(conn_id, init_tty_size, Arc::clone(&child_exit_notifier)) {
                 Ok(done) => {
                     child_done = done;
                 }
@@ -347,27 +349,13 @@ impl Server {
             info!("bidi stream loop finished child_done={}", child_done);
 
             if child_done {
-                info!("'{}' exited, removing from session table", header.name);
+                info!("'{}' exited", header.name);
                 if let Err(err) = self.hooks.on_shell_disconnect(&header.name) {
                     warn!("shell_disconnect hook: {:?}", err);
                 }
 
-                {
-                    let _s = span!(Level::INFO, "2_lock(shells)").entered();
-                    let mut shells = self.shells.lock();
-                    // The publish below is gated on `is_some()` because a
-                    // concurrent kill or reaper may have already removed the
-                    // entry (and published) while we were waiting for the lock.
-                    if shells.remove(&header.name).is_some() {
-                        self.events_bus.publish(&events::Event::SessionRemoved);
-                    }
-                }
-
-                // The child shell has exited, so the shell->client thread should
-                // attempt to read from its stdout and get an error, causing
-                // it to exit. That means we should be safe to join. We use
-                // a separate if statement to avoid holding the shells lock
-                // while we join the old thread.
+                // The watcher waits for the attachment to release the inner lock
+                // before removing the session. Finish handling the client first.
                 if let Some(h) = inner.shell_to_client_join_h.take() {
                     h.join()
                         .map_err(|e| anyhow!("joining shell->client after child exit: {:?}", e))?
@@ -378,7 +366,9 @@ impl Server {
                 {
                     let _s = span!(Level::INFO, "disconnect_lock(shells)").entered();
                     let shells = self.shells.lock();
-                    if let Some(session) = shells.get(&header.name) {
+                    if let Some(session) = shells.get(&header.name).filter(|session| {
+                        Arc::ptr_eq(&session.child_exit_notifier, &child_exit_notifier)
+                    }) {
                         session.lifecycle.record_detached();
                         self.events_bus.publish(&events::Event::SessionDetached);
                     }
@@ -523,7 +513,7 @@ impl Server {
             warn!("new_session hook: {:?}", err);
         }
         let motd = self.config.get().motd.clone().unwrap_or_default();
-        let session = self.spawn_subshell(
+        let (session, register_child_watcher) = self.spawn_subshell(
             conn_id,
             stream,
             header,
@@ -536,38 +526,35 @@ impl Server {
             session_name_template: header.name_template.clone(),
             pid: peer_pid,
         });
+        let child_exit_notifier = Arc::clone(&session.child_exit_notifier);
+        let inner = session.inner.lock_arc();
+        let pager_ctl = Arc::clone(&session.pager_ctl);
+        let watcher_inner = Arc::downgrade(&session.inner);
         {
             let _s = span!(Level::INFO, "select_shell_lock_2(shells)").entered();
             let mut shells = self.shells.lock();
-            // If we're replacing a stale entry whose shell process is
-            // gone, surface that to subscribers before announcing the
-            // replacement.
+            // Announce removal of a stale entry before the new session.
             if shells.insert(header.name.clone(), Box::new(session)).is_some() {
                 self.events_bus.publish(&events::Event::SessionRemoved);
             }
             self.events_bus.publish(&events::Event::SessionCreated);
             self.events_bus.publish(&events::Event::SessionAttached);
         }
+        // Even an immediately exiting child must wait for inventory registration.
+        register_child_watcher.send(watcher_inner).context("registering child watcher")?;
 
-        // we unwrap to propagate the poison as an unwind
-        let _s = span!(Level::INFO, "select_shell_lock_3(shells)").entered();
-        let shells = self.shells.lock();
-
-        // return a reference to the inner session so that
-        // we can work with it without the global session
-        // table lock held
-        if let Some(session) = shells.get(&header.name) {
-            Ok((
-                Some((
-                    Arc::clone(&session.child_exit_notifier),
-                    session.inner.lock_arc(),
-                    Arc::clone(&session.pager_ctl),
-                )),
-                AttachStatus::Created { warnings },
-            ))
-        } else {
-            Ok((None, AttachStatus::UnexpectedError(String::from("selecting session"))))
+        if let Some(ttl_secs) = header.ttl_secs {
+            info!("registering session with ttl with the reaper");
+            self.register_new_reapable_session
+                .send((
+                    header.name.clone(),
+                    Instant::now().add(Duration::from_secs(ttl_secs)),
+                    Arc::downgrade(&child_exit_notifier),
+                ))
+                .context("sending reapable session registration msg")?;
         }
+
+        Ok((Some((child_exit_notifier, inner, pager_ctl)), AttachStatus::Created { warnings }))
     }
 
     #[instrument(skip_all)]
@@ -632,14 +619,13 @@ impl Server {
                 if let Some(s) = shells.get(&session) {
                     let _s = span!(Level::INFO, "lock(shell_to_client_ctl)", s = session).entered();
                     let shell_to_client_ctl = s.shell_to_client_ctl.lock();
-                    shell_to_client_ctl
+                    // An exiting shell can close the control channel during detach.
+                    let status = shell_to_client_ctl
                         .client_connection
                         .send(shell::ClientConnectionMsg::Disconnect)
-                        .context("sending client detach to shell->client")?;
-                    let status = shell_to_client_ctl
-                        .client_connection_ack
-                        .recv()
-                        .context("getting client conn ack")?;
+                        .ok()
+                        .and_then(|()| shell_to_client_ctl.client_connection_ack.recv().ok())
+                        .unwrap_or(shell::ClientConnectionStatus::DetachNone);
                     info!("detached session({}), status = {:?}", session, status);
                     if let shell::ClientConnectionStatus::DetachNone = status {
                         not_attached_sessions.push(session);
@@ -755,8 +741,9 @@ impl Server {
             }
 
             for session in to_remove.iter() {
-                shells.remove(session);
-                self.events_bus.publish(&events::Event::SessionRemoved);
+                if shells.remove(session).is_some() {
+                    self.events_bus.publish(&events::Event::SessionRemoved);
+                }
             }
             if !to_remove.is_empty() {
                 test_hooks::emit("daemon-handle-kill-removed-shells");
@@ -899,9 +886,8 @@ impl Server {
         }
     }
 
-    /// Spawn a subshell and return the session descriptor for it. The
-    /// session is wrapped in an Arc so the inner session can hold a Weak
-    /// back-reference to the session.
+    /// Spawn a subshell and return its descriptor and a channel for telling
+    /// the child watcher when the session has been added to the inventory.
     #[instrument(skip_all)]
     fn spawn_subshell(
         &self,
@@ -911,7 +897,7 @@ impl Server {
         user_info: &user::Info,
         shell_env: &[(OsString, OsString)],
         dump_motd_on_new_session: bool,
-    ) -> anyhow::Result<shell::Session> {
+    ) -> anyhow::Result<(shell::Session, ChildWatcherRegistration)> {
         let shell = if let Some(s) = &self.config.get().shell {
             s.clone()
         } else {
@@ -1021,8 +1007,7 @@ impl Server {
             std::process::exit(1);
         }
 
-        // spawn a background thread to reap the shell when it exits
-        // and notify about the exit by closing a channel.
+        // Reap the shell and notify its attachment of the exit status.
         let child_exit_notifier = Arc::new(ExitNotifier::new());
 
         // The `fork` object logically has two parts, the child pid that serves
@@ -1039,6 +1024,10 @@ impl Server {
         let session_name = header.name.clone();
         let notifiable_child_exit_notifier = Arc::clone(&child_exit_notifier);
         let shell_to_client_child_exit_notifier = Arc::clone(&child_exit_notifier);
+        let (register_child_watcher, registered_session) =
+            crossbeam_channel::bounded::<Weak<Mutex<shell::SessionInner>>>(1);
+        let shells = Arc::clone(&self.shells);
+        let events_bus = Arc::clone(&self.events_bus);
         thread::spawn(move || {
             let _s = span!(Level::INFO, "child_watcher", s = session_name, cid = conn_id).entered();
 
@@ -1050,6 +1039,7 @@ impl Server {
                 unsafe {
                     match libc::waitpid(waitable_child_pid, &mut status, 0) {
                         0 => continue,
+                        -1 if nix::errno::Errno::last() == nix::errno::Errno::EINTR => continue,
                         -1 => {
                             err = Some("waitpid failed");
                             break;
@@ -1074,6 +1064,24 @@ impl Server {
                 }
                 notifiable_child_exit_notifier.notify_exit(1);
             }
+
+            // Notify before waiting for either lock: the attachment and kill
+            // handler can hold those locks while waiting for the exit status.
+            let Ok(inner) = registered_session.recv() else { return };
+            if let Some(inner) = inner.upgrade() {
+                drop(inner.lock());
+            }
+
+            test_hooks::emit("child-watcher-before-session-removal");
+            let mut shells = shells.lock();
+            if shells.get(&session_name).is_some_and(|session| {
+                Arc::ptr_eq(&session.child_exit_notifier, &notifiable_child_exit_notifier)
+            }) {
+                shells.remove(&session_name);
+                events_bus.publish(&events::Event::SessionRemoved);
+            }
+            drop(shells);
+            test_hooks::emit("child-watcher-after-session-removal");
         });
 
         let prompt_prefix_is_blank =
@@ -1162,22 +1170,18 @@ impl Server {
                 child_exit_notifier: shell_to_client_child_exit_notifier,
             })?);
 
-        if let Some(ttl_secs) = header.ttl_secs {
-            info!("registering session with ttl with the reaper");
-            self.register_new_reapable_session
-                .send((header.name.clone(), Instant::now().add(Duration::from_secs(ttl_secs))))
-                .context("sending reapable session registration msg")?;
-        }
-
-        Ok(shell::Session {
-            shell_to_client_ctl,
-            pager_ctl: Arc::new(Mutex::new(None)),
-            child_pid,
-            child_exit_notifier,
-            started_at: time::SystemTime::now(),
-            lifecycle: shell::SessionLifecycle::default(),
-            inner: Arc::new(Mutex::new(session_inner)),
-        })
+        Ok((
+            shell::Session {
+                shell_to_client_ctl,
+                pager_ctl: Arc::new(Mutex::new(None)),
+                child_pid,
+                child_exit_notifier,
+                started_at: time::SystemTime::now(),
+                lifecycle: shell::SessionLifecycle::default(),
+                inner: Arc::new(Mutex::new(session_inner)),
+            },
+            register_child_watcher,
+        ))
     }
 
     /// Set up the environment for the shell, returning the right TERM value.

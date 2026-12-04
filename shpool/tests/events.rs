@@ -244,3 +244,72 @@ fn multiple_subscribers_each_get_independent_streams() -> anyhow::Result<()> {
 
     Ok(())
 }
+
+#[test]
+#[timeout(30000)]
+fn detached_child_exit_removes_session() -> anyhow::Result<()> {
+    let mut d = daemon::Proc::new(
+        "norc.toml",
+        DaemonArgs { listen_events: false, ..DaemonArgs::default() },
+    )?;
+    let mut sub = d.connect_events()?;
+    sub.get_ref().set_read_timeout(Some(std::time::Duration::from_secs(5)))?;
+
+    let exit_file = d.tmp_dir.path().join("exit");
+    let cmd =
+        format!("sh -c 'while [ ! -f \"$1\" ]; do sleep 0.02; done' sh {}", exit_file.display());
+    let mut attach = d.attach(
+        "test-exit",
+        AttachArgs { background: true, null_stdin: true, cmd: Some(cmd), ..AttachArgs::default() },
+    )?;
+    assert!(attach.proc.wait()?.success());
+
+    assert_eq!(next_event(&mut sub)?["type"], "session.created");
+    assert_eq!(next_event(&mut sub)?["type"], "session.attached");
+    assert_eq!(next_event(&mut sub)?["type"], "session.detached");
+    d.wait_until_list_matches(|out| out.contains("test-exit") && out.contains("disconnected"))?;
+
+    std::fs::File::create(exit_file)?;
+    assert_eq!(next_event(&mut sub)?["type"], "session.removed");
+    assert!(!String::from_utf8(d.list()?.stdout)?.contains("test-exit"));
+
+    Ok(())
+}
+
+#[cfg(feature = "test_hooks")]
+#[test]
+#[timeout(30000)]
+fn delayed_exit_cleanup_preserves_replacement_after_kill() -> anyhow::Result<()> {
+    let mut d = daemon::Proc::new("norc.toml", DaemonArgs::default())?;
+    let mut sub = d.connect_events()?;
+    sub.get_ref().set_read_timeout(Some(std::time::Duration::from_secs(5)))?;
+    d.send_event_command("pause-at child-watcher-before-session-removal")?;
+
+    let mut original = d.attach("reused", AttachArgs::default())?;
+    assert_eq!(next_event(&mut sub)?["type"], "session.created");
+    assert_eq!(next_event(&mut sub)?["type"], "session.attached");
+    let mut output = original.line_matcher()?;
+    original.run_cmd("printf '%s%s\\n' final -output")?;
+    output.scan_until_re("final-output$")?;
+    original.run_cmd("exit 19")?;
+    assert_eq!(original.proc.wait()?.code(), Some(19));
+
+    d.await_event("paused-at child-watcher-before-session-removal")?;
+    assert!(d.kill(vec!["reused".into()])?.status.success());
+    assert_eq!(next_event(&mut sub)?["type"], "session.removed");
+
+    let mut replacement = d.attach("reused", AttachArgs::default())?;
+    assert_eq!(next_event(&mut sub)?["type"], "session.created");
+    assert_eq!(next_event(&mut sub)?["type"], "session.attached");
+    d.send_event_command("release child-watcher-before-session-removal")?;
+    d.await_event("child-watcher-after-session-removal")?;
+
+    d.wait_until_list_matches(|out| out.contains("reused") && out.contains("attached"))?;
+    let mut output = replacement.line_matcher()?;
+    replacement.run_cmd("printf '%s%s\\n' still -running")?;
+    output.scan_until_re("still-running$")?;
+    assert!(d.detach(vec!["reused".into()])?.status.success());
+    assert_eq!(next_event(&mut sub)?["type"], "session.detached");
+
+    Ok(())
+}
